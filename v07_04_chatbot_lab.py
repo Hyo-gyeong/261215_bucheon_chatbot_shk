@@ -35,6 +35,13 @@ MAX_RETRY = 2         # 일시 오류일 때 재시도 최대 횟수
 RETRY_SECONDS = 3     # 재시도 사이 기본 대기(초)
 MAX_AUTO_WAIT = 60    # 429 인데 이 초 이하로 풀린다면(분당 제한) 한도 소진이 아니라 일시 오류로 봄
 
+# ---- 토큰 절약 설정 (.env 로 바꿀 수 있음)
+# gpt-oss·gemini 는 '생각(추론)'에도 토큰을 쓰므로 너무 낮추면 답이 중간에 잘린다.
+MAX_TOKENS = int(os.getenv("MAX_TOKENS", "1500"))      # 답변 1회의 출력 토큰 상한 (Groq)
+GEMINI_MAX_TOKENS = int(os.getenv("GEMINI_MAX_TOKENS", "3000"))   # Gemini 는 생각 토큰이 커서 더 넉넉히
+MAX_HISTORY = 4       # 시스템 프롬프트·첫 질문 뒤에 남길 최근 메시지 수 (넘으면 오래된 것은 요약)
+OLD_ANSWER_CHARS = 300   # 지난 답변을 다시 보낼 때 남기는 글자 수
+
 # ---------------------------------------------------------------- 사주 표 데이터
 GAN = dict(zip("甲乙丙丁戊己庚辛壬癸", ["갑", "을", "병", "정", "무", "기", "경", "신", "임", "계"]))
 ZHI = dict(zip("子丑寅卯辰巳午未申酉戌亥",
@@ -241,7 +248,9 @@ def parse_seconds(value):
 def ask_groq(messages):
     client = Groq(api_key=os.getenv("GROQ_API_KEY"), max_retries=0)   # 재시도는 우리가 직접 한다
     try:
-        res = client.chat.completions.create(model=GROQ_MODEL, messages=messages, temperature=0.8)
+        extra = {"reasoning_effort": "low"} if "gpt-oss" in GROQ_MODEL else {}   # 추론 토큰 절약
+        res = client.chat.completions.create(model=GROQ_MODEL, messages=messages, temperature=0.8,
+                                             max_tokens=MAX_TOKENS, **extra)
     except APIStatusError as e:
         raise classify(e.status_code, parse_seconds(e.response.headers.get("retry-after"))) from e
     except APIConnectionError as e:
@@ -259,7 +268,7 @@ def ask_gemini(messages):
             f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
             headers={"x-goog-api-key": key},
             json={"system_instruction": {"parts": [{"text": system}]}, "contents": contents,
-                  "generationConfig": {"temperature": 0.8}}, timeout=60)
+                  "generationConfig": {"temperature": 0.8, "maxOutputTokens": GEMINI_MAX_TOKENS}}, timeout=60)
     except requests.RequestException as e:      # 연결 실패·시간 초과
         raise TemporaryError() from e
     if r.status_code >= 400:
@@ -307,6 +316,21 @@ def ask_llm(messages, say):
     if providers and all(st == "exhausted" for st in states):
         raise ServiceStop
     raise LLMUnavailable
+
+
+def trim_history(messages):
+    """토큰 절약: 시스템 프롬프트와 첫 질문은 두고, 최근 MAX_HISTORY 개만 남긴다.
+    잘려 나가는 오래된 대화는 AI 호출 없이 코드로 한 줄 요약하고, 지난 답변은 앞부분만 남긴다."""
+    head, rest = messages[:2], messages[2:]
+    dropped, rest = rest[:-MAX_HISTORY], rest[-MAX_HISTORY:]
+    if len(rest) > 1:      # 마지막(새 요청)을 뺀 지난 답변은 길이를 줄인다
+        rest = [dict(m, content=m["content"][:OLD_ANSWER_CHARS] + "…")
+                if m["role"] == "assistant" and len(m["content"]) > OLD_ANSWER_CHARS else m
+                for m in rest[:-1]] + rest[-1:]
+    if dropped:
+        note = f"(앞선 대화 {len(dropped)}개는 토큰 절약을 위해 생략했다. 추천한 가게는 그대로 유지한다.)"
+        head = head + [{"role": "user", "content": note}]
+    return head + rest
 
 
 # ---------------------------------------------------------------- 5. 출력 꾸미기
@@ -411,7 +435,8 @@ def build_system(tone_desc, saju, meal, cands):
 규칙:
 1. 추천은 반드시 위 [후보 가게] 안에서, 한 곳만 한다. 목록에 없는 가게·주소·거리는 지어내지 마라. 메뉴·맛·가격 같은 세부 정보도 분류와 검색어로 알 수 있는 범위만 말한다.
 2. 지도 링크는 반드시 별도의 줄에 쓴다.
-3. '사주는 재미용' 같은 면책 문구는 쓰지 않는다(프로그램이 따로 안내한다)."""
+3. '사주는 재미용' 같은 면책 문구는 쓰지 않는다(프로그램이 따로 안내한다).
+4. 짧게 답한다. 항목마다 요일당 한 줄, 맛집 추천은 한 곳·이유 한 문장, 전체 600자 안팎으로 쓰고 같은 말을 반복하지 않는다."""
 
 
 # ---------------------------------------------------------------- 7. 실행
@@ -474,6 +499,7 @@ def run_session():
             messages = [{"role": "system", "content": build_system(tone[1], saju, meal, cands)}, first_ask,
                         {"role": "assistant", "content": answer},
                         {"role": "user", "content": "말투가 바뀌었어. 같은 가게를 새 말투로 처음부터 다시 말해줘."}]
+            messages = trim_history(messages)
             try:
                 answer = ask_llm(messages, say)
             except ServiceStop:
